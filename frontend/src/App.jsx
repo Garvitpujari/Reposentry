@@ -67,6 +67,8 @@ function App() {
   const [loadingRepo, setLoadingRepo] = useState(false);
   const [analyzingId, setAnalyzingId] = useState(null);
   const [loadingAnalysisId, setLoadingAnalysisId] = useState(null);
+  const [applyingId, setApplyingId] = useState(null);
+  const [mergingId, setMergingId] = useState(null);
   const [error, setError] = useState("");
 
   const checkHealth = useCallback(async () => {
@@ -143,6 +145,7 @@ function App() {
                 ...item,
                 latest_analysis_id: result.analysis_id,
                 latest_status: result.verification_status,
+                workflow_stage: result.workflow_stage,
               }
             : item,
         ),
@@ -154,8 +157,83 @@ function App() {
     }
   }
 
+  async function applyFix(pullRequest) {
+    setError("");
+    setApplyingId(pullRequest.id);
+    try {
+      const result = await request(`/api/prs/${pullRequest.id}/apply-fix`, {
+        method: "POST",
+      });
+      setAnalysis(result);
+      setPullRequests((current) =>
+        current.map((item) =>
+          item.id === pullRequest.id
+            ? {
+                ...item,
+                latest_analysis_id: result.analysis_id,
+                latest_status: result.verification_status,
+                workflow_stage: result.workflow_stage,
+                head_sha: result.head_sha,
+              }
+            : item,
+        ),
+      );
+      setSelectedPr((current) =>
+        current?.id === pullRequest.id
+          ? {
+              ...current,
+              latest_analysis_id: result.analysis_id,
+              latest_status: result.verification_status,
+              workflow_stage: result.workflow_stage,
+              head_sha: result.head_sha,
+            }
+          : current,
+      );
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setApplyingId(null);
+    }
+  }
+
+  async function mergePullRequest(pullRequest) {
+    if (!window.confirm(`Approve and merge PR #${pullRequest.pr_number}?`)) {
+      return;
+    }
+    setError("");
+    setMergingId(pullRequest.id);
+    try {
+      await request(`/api/prs/${pullRequest.id}/merge`, { method: "POST" });
+      setPullRequests((current) =>
+        current.map((item) =>
+          item.id === pullRequest.id
+            ? { ...item, state: "MERGED", workflow_stage: "MERGED" }
+            : item,
+        ),
+      );
+      setSelectedPr((current) =>
+        current?.id === pullRequest.id
+          ? { ...current, state: "MERGED", workflow_stage: "MERGED" }
+          : current,
+      );
+      setAnalysis((current) =>
+        current
+          ? { ...current, workflow_stage: "MERGED" }
+          : current,
+      );
+    } catch (requestError) {
+      setError(requestError.message);
+    } finally {
+      setMergingId(null);
+    }
+  }
+
   const totalReviewed = pullRequests.filter((item) => item.latest_status).length;
   const findings = analysis?.bugs || [];
+  const remainingCriticalHigh =
+    analysis?.reanalysis?.bugs?.filter((bug) =>
+      ["critical", "high"].includes(bug.severity),
+    ).length || 0;
 
   return (
     <div className="app-shell">
@@ -319,11 +397,23 @@ function App() {
                         </span>
                       </button>
                       <div className="pr-actions">
-                        <StatusPill status={pullRequest.latest_status} />
+                        {pullRequest.state === "MERGED" ? (
+                          <span className="status-pill status-merged">
+                            <span className="status-dot" />
+                            Merged
+                          </span>
+                        ) : (
+                          <StatusPill status={pullRequest.latest_status} />
+                        )}
                         <button
                           className={`review-button ${pullRequest.latest_status ? "review-again" : ""}`}
                           onClick={() => analyzePullRequest(pullRequest, Boolean(pullRequest.latest_status))}
-                          disabled={analyzingId === pullRequest.id || apiState !== "online"}
+                          disabled={
+                            analyzingId === pullRequest.id ||
+                            applyingId === pullRequest.id ||
+                            mergingId === pullRequest.id ||
+                            apiState !== "online"
+                          }
                         >
                           {analyzingId === pullRequest.id ? <><span className="spinner" /> Reviewing</> : pullRequest.latest_status ? "Re-review" : "Review"}
                         </button>
@@ -352,11 +442,27 @@ function App() {
                   <span className="placeholder-icon">⌕</span>
                   <p>Select a pull request to view its review summary, findings, and verification result.</p>
                 </div>
-              ) : loadingAnalysisId === selectedPr.id || analyzingId === selectedPr.id ? (
+              ) : loadingAnalysisId === selectedPr.id || analyzingId === selectedPr.id || applyingId === selectedPr.id || mergingId === selectedPr.id ? (
                 <div className="analysis-loading">
                   <span className="large-spinner" />
-                  <strong>{analyzingId === selectedPr.id ? "Review in progress" : "Loading review"}</strong>
-                  <p>{analyzingId === selectedPr.id ? "Fetching changes, checking for bugs, and verifying any proposed fix." : "Retrieving the latest saved analysis."}</p>
+                  <strong>
+                    {applyingId === selectedPr.id
+                      ? "Applying fix & re-analyzing"
+                      : mergingId === selectedPr.id
+                        ? "Merging pull request"
+                        : analyzingId === selectedPr.id
+                          ? "Review in progress"
+                          : "Loading review"}
+                  </strong>
+                  <p>
+                    {applyingId === selectedPr.id
+                      ? "Pushing the verified patch, posting its explanation, and checking the updated changes."
+                      : mergingId === selectedPr.id
+                        ? "Confirming the GitHub merge and updating this review."
+                        : analyzingId === selectedPr.id
+                          ? "Fetching changes, checking for bugs, and verifying any proposed fix."
+                          : "Retrieving the latest saved analysis."}
+                  </p>
                 </div>
               ) : analysis ? (
                 <div className="analysis-results">
@@ -408,6 +514,67 @@ function App() {
                       <summary>Generated regression tests</summary>
                       <pre>{analysis.regression_tests}</pre>
                     </details>
+                  )}
+                  {analysis.verification_status === "VERIFIED_F2P" &&
+                    analysis.workflow_stage === "AUDITED" && (
+                      <div className="workflow-actions">
+                        <p>The verified patch is ready for your review before it is applied to the PR branch.</p>
+                        <button
+                          className="workflow-button"
+                          onClick={() => applyFix(selectedPr)}
+                          disabled={apiState !== "online"}
+                        >
+                          Apply Fix &amp; Re-Analyze
+                        </button>
+                      </div>
+                    )}
+                  {["RE_ANALYZED", "MERGED"].includes(analysis.workflow_stage) && (
+                    <>
+                      {analysis.explanation && (
+                        <section className="explanation-card">
+                          <h3>What Changed</h3>
+                          <h4>Root cause</h4>
+                          <p>{analysis.explanation.root_cause}</p>
+                          <h4>Changes made</h4>
+                          <ul>
+                            {analysis.explanation.changes_made.map((change, index) => (
+                              <li key={`${index}-${change}`}>{change}</li>
+                            ))}
+                          </ul>
+                          <h4>Verification</h4>
+                          <p>{analysis.explanation.verification_summary}</p>
+                          <small>{analysis.explanation.merge_readiness_note}</small>
+                        </section>
+                      )}
+                      <div
+                        className={`reanalysis-banner ${remainingCriticalHigh ? "has-findings" : ""}`}
+                        role="status"
+                      >
+                        <strong>
+                          {remainingCriticalHigh === 0
+                            ? "0 Critical/High Bugs Remaining"
+                            : `${remainingCriticalHigh} Critical/High Bugs Remaining`}
+                        </strong>
+                        <p>{analysis.reanalysis?.summary}</p>
+                      </div>
+                      {analysis.workflow_stage === "RE_ANALYZED" &&
+                        remainingCriticalHigh === 0 &&
+                        selectedPr.state !== "MERGED" && (
+                          <button
+                            className="workflow-button merge-button"
+                            onClick={() => mergePullRequest(selectedPr)}
+                            disabled={apiState !== "online"}
+                          >
+                            Approve &amp; Merge PR
+                          </button>
+                        )}
+                    </>
+                  )}
+                  {analysis.workflow_stage === "MERGED" && (
+                    <div className="merged-card" role="status">
+                      <span className="status-dot" />
+                      Pull request merged
+                    </div>
                   )}
                   <button className="rerun-link" onClick={() => analyzePullRequest(selectedPr, true)} disabled={apiState !== "online"}>
                     Run a fresh review

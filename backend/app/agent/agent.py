@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any, Literal, TypedDict
 
@@ -12,7 +13,7 @@ from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from app.config import settings
-from app.models.schemas import BugFinding
+from app.models.schemas import BugFinding, DeveloperExplanation
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +278,67 @@ async def audit_code_node(state: AgentState) -> dict[str, Any]:
         "patch_diff": None,
         "regression_tests": None,
     }
+
+
+async def explain_changes(
+    bug_audit: Mapping[str, Any],
+    fix_patch: str,
+    sandbox_logs: str,
+) -> DeveloperExplanation:
+    """Explain a verified patch using its audit findings and F2P evidence."""
+    system_prompt = (
+        "You explain verified code fixes to developers. Ground every statement "
+        "only in the supplied audit, unified diff, and sandbox logs. Keep "
+        "root_cause to 1-2 sentences, changes_made as concise bullets, "
+        "verification_summary specific about the fail-to-pass evidence, and "
+        "merge_readiness_note brief and candid about residual risk. Do not "
+        "claim tests passed unless the logs demonstrate it. Return only a JSON "
+        "object matching this schema:\n"
+        + json.dumps(DeveloperExplanation.model_json_schema())
+    )
+    user_prompt = (
+        f"Bug audit:\n{json.dumps(bug_audit)}\n\n"
+        f"Verified fix patch:\n{fix_patch}\n\n"
+        f"Fail-to-Pass sandbox logs:\n{sandbox_logs}"
+    )
+    try:
+        result = await _chat_model().with_structured_output(
+            DeveloperExplanation, method="json_mode"
+        ).ainvoke(
+            [("system", system_prompt), ("human", user_prompt)]
+        )
+        return (
+            result
+            if isinstance(result, DeveloperExplanation)
+            else DeveloperExplanation.model_validate(result)
+        )
+    except Exception as error:
+        logger.exception("The Groq request failed while explaining a verified patch.")
+        raise RuntimeError(
+            "The Groq request failed while explaining a verified patch. Check "
+            "GROQ_MODEL, API-key access, and the backend logs."
+        ) from error
+
+
+async def run_reanalysis(
+    pr_context: str,
+    changed_files: list[str],
+) -> dict[str, Any]:
+    """Run the existing audit node on the updated PR without generating a patch."""
+    state: AgentState = {
+        "pr_context": pr_context,
+        "changed_files": changed_files,
+        "source_files": {},
+        "changed_line_ranges": {},
+        "summary": "",
+        "bugs": [],
+        "patch_diff": None,
+        "regression_tests": None,
+        "retry_count": 0,
+        "sandbox_feedback": None,
+    }
+    audit = await audit_code_node(state)
+    return {"summary": audit["summary"], "bugs": audit["bugs"]}
 
 
 async def generate_fix_and_tests_node(state: AgentState) -> dict[str, Any]:

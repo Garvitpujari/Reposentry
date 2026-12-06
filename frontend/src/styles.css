@@ -144,6 +144,8 @@ h1 { color: #202537; font: 800 27px Manrope, sans-serif; letter-spacing: -.9px; 
 .status-patch_failed .status-dot { background: #e0a04e; }
 .status-error { color: #bd5b5e; }
 .status-error .status-dot { background: #d66b6e; }
+.status-merged { color: #695bc6; }
+.status-merged .status-dot { background: #7669d5; }
 .review-button { min-width: 61px; border: 1px solid #dedaf9; border-radius: 5px; padding: 6px 9px; color: #695bc6; background: #f9f8ff; font-size: 9px; font-weight: 600; }
 .review-button:hover { background: #efedff; }
 .review-button.review-again { color: #686e7e; border-color: #e7e8ee; background: #fff; }
@@ -199,6 +201,27 @@ h1 { color: #202537; font: 800 27px Manrope, sans-serif; letter-spacing: -.9px; 
 .download-patch span { font-size: 14px; }
 .rerun-link { display: block; border: 0; color: #8278cb; background: transparent; padding: 11px 0 0; margin: 0 auto; font-size: 8px; }
 .rerun-link:hover { color: #5549b0; }
+.workflow-actions { margin-top: 13px; padding: 11px; border: 1px solid #e8e5fb; border-radius: 6px; background: #faf9ff; }
+.workflow-actions p { color: #777c8b; font-size: 8px; line-height: 1.55; margin: 0 0 9px; }
+.workflow-button { width: 100%; border: 0; border-radius: 5px; padding: 10px 12px; color: #fff; background: #6f60d4; font-size: 9px; font-weight: 700; transition: background .15s; }
+.workflow-button:hover:not(:disabled) { background: #5c4dc0; }
+.merge-button { margin-top: 10px; background: #438d69; }
+.merge-button:hover:not(:disabled) { background: #347653; }
+.explanation-card { margin-top: 13px; padding: 12px; border: 1px solid #e8e5fb; border-radius: 6px; background: #fcfbff; }
+.explanation-card h3 { color: #4a456f; font: 700 10px Manrope, sans-serif; margin: 0 0 10px; }
+.explanation-card h4 { color: #626779; font-size: 8px; margin: 9px 0 4px; }
+.explanation-card p, .explanation-card li { color: #777c8b; font-size: 8px; line-height: 1.6; }
+.explanation-card p { margin: 0; }
+.explanation-card ul { margin: 4px 0; padding-left: 15px; }
+.explanation-card small { display: block; margin-top: 9px; color: #878b98; font-size: 8px; line-height: 1.5; }
+.reanalysis-banner { margin-top: 10px; padding: 10px; border: 1px solid #dcefe3; border-radius: 6px; background: #f2faf5; }
+.reanalysis-banner strong { color: #438765; font-size: 9px; }
+.reanalysis-banner p { color: #81998c; font-size: 8px; line-height: 1.5; margin: 5px 0 0; }
+.reanalysis-banner.has-findings { border-color: #f1d8d1; background: #fff7f4; }
+.reanalysis-banner.has-findings strong { color: #ad5949; }
+.reanalysis-banner.has-findings p { color: #9a7b75; }
+.merged-card { display: flex; align-items: center; gap: 7px; margin-top: 12px; padding: 10px; border-radius: 6px; color: #695bc6; background: #f2f0ff; font-size: 9px; font-weight: 700; }
+.merged-card .status-dot { width: 7px; height: 7px; background: #7669d5; }
 .page-footer { display: flex; justify-content: space-between; gap: 10px; padding: 17px 2px 0; color: #a0a4b0; font-size: 8px; }
 .footer-check { color: #5ca17b; font-weight: 700; margin-right: 4px; }
 .footer-separator { padding: 0 5px; color: #c9cbd3; }

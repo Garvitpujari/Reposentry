@@ -13,7 +13,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from app.agent.agent import run_pr_review_agent
+from app.agent.agent import explain_changes, run_pr_review_agent, run_reanalysis
 from app.agent.ast_parser import build_pr_review_context
 from app.agent.sandbox import verify_patch_and_tests
 from app.config import settings
@@ -23,13 +23,19 @@ from app.database import (
     get_repo_prs,
     init_db,
     save_analysis,
+    update_analysis_workflow,
+    update_pull_request_head,
+    update_pull_request_state,
     upsert_pull_requests,
     upsert_repository,
 )
 from app.models.schemas import (
     AnalysisResponse,
     BugFinding,
+    DeveloperExplanation,
+    MergeResponse,
     PullRequestItem,
+    ReanalysisReport,
     RepoConnectRequest,
     RepoConnectResponse,
 )
@@ -164,6 +170,21 @@ def _parse_bugs_json(value: Any) -> list[BugFinding]:
         ) from error
 
 
+def _parse_workflow_json(
+    value: Any, model: type[DeveloperExplanation] | type[ReanalysisReport]
+) -> Any:
+    """Parse and validate an optional structured workflow value."""
+    if value is None:
+        return None
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+        return model.model_validate(parsed)
+    except (json.JSONDecodeError, TypeError, ValueError) as error:
+        raise HTTPException(
+            status_code=500, detail="Stored workflow data is invalid."
+        ) from error
+
+
 def _analysis_response(
     row: Mapping[str, Any], *, pr_id: int | None = None
 ) -> AnalysisResponse:
@@ -178,6 +199,13 @@ def _analysis_response(
         regression_tests=row.get("regression_tests"),
         verification_status=row["verification_status"],
         verification_logs=row.get("verification_logs"),
+        workflow_stage=row.get("workflow_stage", "AUDITED"),
+        explanation=_parse_workflow_json(
+            row.get("explanation_json"), DeveloperExplanation
+        ),
+        reanalysis=_parse_workflow_json(
+            row.get("reanalysis_json"), ReanalysisReport
+        ),
         created_at=str(row["created_at"]),
     )
 
@@ -197,6 +225,9 @@ def _pull_request_item(
         state=str(pull_request["state"]),
         latest_analysis_id=int(analysis["id"]) if analysis else None,
         latest_status=str(analysis["verification_status"]) if analysis else None,
+        workflow_stage=str(analysis.get("workflow_stage", "AUDITED"))
+        if analysis
+        else None,
     )
 
 
@@ -364,6 +395,191 @@ async def analyze_pull_request(
             status_code=500, detail="Analysis was saved but could not be retrieved."
         )
     return _analysis_response(saved, pr_id=pr_id)
+
+
+@app.post("/api/prs/{pr_id}/apply-fix", response_model=AnalysisResponse)
+async def apply_fix_to_pull_request(pr_id: int) -> AnalysisResponse:
+    """Apply a verified patch, explain it, and audit the updated pull request."""
+    pull_request = await _get_pr_with_repository(pr_id)
+    if pull_request is None:
+        raise HTTPException(status_code=404, detail="Pull request not found.")
+    analysis = await get_latest_analysis_for_pr(pr_id)
+    if analysis is None:
+        raise HTTPException(status_code=409, detail="Analyze this pull request first.")
+    if analysis["verification_status"] != "VERIFIED_F2P" or not analysis.get(
+        "patch_diff"
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Applying a fix requires a valid patch verified by the F2P sandbox.",
+        )
+
+    workflow_stage = str(analysis.get("workflow_stage", "AUDITED"))
+    if workflow_stage == "RE_ANALYZED":
+        return _analysis_response(analysis, pr_id=pr_id)
+    if workflow_stage not in {"AUDITED", "PATCH_APPLIED"}:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot apply a fix while workflow stage is {workflow_stage}.",
+        )
+
+    owner = str(pull_request["owner"])
+    repo = str(pull_request["repo_name"])
+    pr_number = int(pull_request["pr_number"])
+    async with GitHubClient() as github_client:
+        remote_pr = await github_client.get_pull_request(owner, repo, pr_number)
+        if remote_pr.get("state") != "open":
+            raise HTTPException(status_code=409, detail="Pull request is not open.")
+        head = remote_pr.get("head")
+        if not isinstance(head, Mapping) or not isinstance(head.get("ref"), str):
+            raise HTTPException(
+                status_code=502, detail="GitHub returned invalid pull request head data."
+            )
+        head_branch = str(head["ref"])
+        head_sha = head.get("sha")
+        head_repository = head.get("repo")
+        head_full_name = (
+            head_repository.get("full_name")
+            if isinstance(head_repository, Mapping)
+            else None
+        )
+        patch_owner, patch_repo = (
+            parse_repo_url(str(head_full_name))
+            if isinstance(head_full_name, str) and head_full_name
+            else (owner, repo)
+        )
+
+        if workflow_stage == "AUDITED":
+            if not isinstance(head_sha, str) or head_sha != analysis["head_sha"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "The pull request head changed after verification. "
+                        "Run a fresh review before applying the patch."
+                    ),
+                )
+            commit_sha = await github_client.apply_patch_to_pr_branch(
+                patch_owner,
+                patch_repo,
+                head_branch,
+                str(analysis["patch_diff"]),
+                f"Apply RepoSentry verified fix for PR #{pr_number}",
+            )
+            await update_pull_request_head(pr_id, commit_sha)
+            await update_analysis_workflow(
+                int(analysis["id"]), "PATCH_APPLIED"
+            )
+
+        explanation = await explain_changes(
+            {
+                "summary": analysis["summary"],
+                "bugs": json.loads(str(analysis["bugs_json"])),
+            },
+            str(analysis["patch_diff"]),
+            str(analysis.get("verification_logs") or ""),
+        )
+        updated_pr = await github_client.get_pull_request(owner, repo, pr_number)
+        updated_head = updated_pr.get("head")
+        updated_head_sha = (
+            updated_head.get("sha")
+            if isinstance(updated_head, Mapping)
+            else None
+        )
+        if not isinstance(updated_head_sha, str):
+            raise HTTPException(
+                status_code=502, detail="GitHub returned invalid updated head data."
+            )
+        await update_pull_request_head(pr_id, updated_head_sha)
+        context = await build_pr_review_context(
+            github_client, owner, repo, pr_number, updated_head_sha
+        )
+        audit = await run_reanalysis(
+            context["prompt_context"], context["changed_py_files"]
+        )
+        report = ReanalysisReport.model_validate(
+            {"summary": audit["summary"], "bugs": audit["bugs"]}
+        )
+        remaining = sum(
+            bug.severity in {"critical", "high"} for bug in report.bugs
+        )
+        comment_body = (
+            "## RepoSentry verified fix\n\n"
+            f"**Root cause:** {explanation.root_cause}\n\n"
+            "**What changed:**\n"
+            + "\n".join(f"- {item}" for item in explanation.changes_made)
+            + "\n\n"
+            f"**Fail-to-Pass verification:** {explanation.verification_summary}\n\n"
+            f"**Post-patch re-analysis:** {report.summary}\n\n"
+            f"**Remaining critical/high findings:** {remaining}\n\n"
+            f"_{explanation.merge_readiness_note}_"
+        )
+        await github_client.post_pr_comment(
+            owner, repo, pr_number, comment_body
+        )
+
+    await update_analysis_workflow(
+        int(analysis["id"]),
+        "RE_ANALYZED",
+        head_sha=updated_head_sha,
+        explanation_json=explanation.model_dump_json(),
+        reanalysis_json=report.model_dump_json(),
+    )
+    saved = await get_analysis_by_id(int(analysis["id"]))
+    if saved is None:
+        raise HTTPException(
+            status_code=500, detail="Updated review could not be retrieved."
+        )
+    return _analysis_response(saved, pr_id=pr_id)
+
+
+@app.post("/api/prs/{pr_id}/merge", response_model=MergeResponse)
+async def merge_pull_request(pr_id: int) -> MergeResponse:
+    """Merge a pull request only after a clean post-fix re-analysis."""
+    pull_request = await _get_pr_with_repository(pr_id)
+    if pull_request is None:
+        raise HTTPException(status_code=404, detail="Pull request not found.")
+    analysis = await get_latest_analysis_for_pr(pr_id)
+    if analysis is None or analysis.get("workflow_stage") != "RE_ANALYZED":
+        raise HTTPException(
+            status_code=409,
+            detail="The pull request must be re-analyzed before it can be merged.",
+        )
+    reanalysis = _parse_workflow_json(
+        analysis.get("reanalysis_json"), ReanalysisReport
+    )
+    if reanalysis is None:
+        raise HTTPException(
+            status_code=409, detail="Post-patch re-analysis data is unavailable."
+        )
+    remaining = [
+        bug for bug in reanalysis.bugs if bug.severity in {"critical", "high"}
+    ]
+    if remaining:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot merge: {len(remaining)} critical/high finding(s) remain."
+            ),
+        )
+
+    async with GitHubClient() as github_client:
+        try:
+            await github_client.merge_pull_request(
+                str(pull_request["owner"]),
+                str(pull_request["repo_name"]),
+                int(pull_request["pr_number"]),
+                f"{pull_request['title']} (#{pull_request['pr_number']})",
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+    await update_analysis_workflow(int(analysis["id"]), "MERGED")
+    await update_pull_request_state(pr_id, "MERGED")
+    return MergeResponse(
+        pr_id=pr_id,
+        pr_number=int(pull_request["pr_number"]),
+        state="MERGED",
+        workflow_stage="MERGED",
+    )
 
 
 @app.get("/api/prs/{pr_id}/analysis", response_model=AnalysisResponse)

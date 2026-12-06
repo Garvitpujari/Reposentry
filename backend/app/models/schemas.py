@@ -78,6 +78,9 @@ class PullRequestItem(StrictModel):
     state: str
     latest_analysis_id: int | None = None
     latest_status: str | None = None
+    workflow_stage: Literal[
+        "AUDITED", "PATCH_APPLIED", "RE_ANALYZED", "MERGED"
+    ] | None = None
 
 
 class RepoConnectResponse(StrictModel):
@@ -103,6 +106,22 @@ class BugFinding(StrictModel):
     evidence: str
 
 
+class DeveloperExplanation(StrictModel):
+    """Plain-English explanation of a verified patch and its test evidence."""
+
+    root_cause: str
+    changes_made: list[str]
+    verification_summary: str
+    merge_readiness_note: str
+
+
+class ReanalysisReport(StrictModel):
+    """Post-patch audit results."""
+
+    summary: str
+    bugs: list[BugFinding]
+
+
 class AnalysisResponse(StrictModel):
     """Analysis result and verification metadata for a pull request."""
 
@@ -117,4 +136,18 @@ class AnalysisResponse(StrictModel):
         "VERIFIED_F2P", "PATCH_FAILED", "NO_BUGS", "ERROR"
     ]
     verification_logs: str | None = None
+    workflow_stage: Literal[
+        "AUDITED", "PATCH_APPLIED", "RE_ANALYZED", "MERGED"
+    ] = "AUDITED"
+    explanation: DeveloperExplanation | None = None
+    reanalysis: ReanalysisReport | None = None
     created_at: str
+
+
+class MergeResponse(StrictModel):
+    """Confirmation that the pull request was merged."""
+
+    pr_id: int
+    pr_number: int
+    state: Literal["MERGED"]
+    workflow_stage: Literal["MERGED"]

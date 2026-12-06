@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS analyses (
     regression_tests TEXT,
     verification_status TEXT NOT NULL,
     verification_logs TEXT,
+    workflow_stage TEXT NOT NULL DEFAULT 'AUDITED',
+    explanation_json TEXT,
+    reanalysis_json TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 """
@@ -79,9 +82,30 @@ async def _connect() -> AsyncIterator[aiosqlite.Connection]:
 
 
 async def init_db() -> None:
-    """Create the persistence schema if it does not already exist."""
+    """Create the persistence schema and apply additive column migrations."""
     async with _connect() as connection:
         await connection.executescript(SCHEMA)
+        cursor = await connection.execute("PRAGMA table_info(analyses)")
+        columns = {str(row["name"]) for row in await cursor.fetchall()}
+        migrations = {
+            "workflow_stage": (
+                "ALTER TABLE analyses ADD COLUMN workflow_stage "
+                "TEXT NOT NULL DEFAULT 'AUDITED'"
+            ),
+            "explanation_json": (
+                "ALTER TABLE analyses ADD COLUMN explanation_json TEXT"
+            ),
+            "reanalysis_json": (
+                "ALTER TABLE analyses ADD COLUMN reanalysis_json TEXT"
+            ),
+        }
+        for column, statement in migrations.items():
+            if column not in columns:
+                try:
+                    await connection.execute(statement)
+                except aiosqlite.OperationalError as error:
+                    if "duplicate column name" not in str(error).lower():
+                        raise
         await connection.commit()
 
 
@@ -262,3 +286,53 @@ async def get_latest_analysis_for_pr(pr_id: int) -> dict[str, Any] | None:
         )
         row = await cursor.fetchone()
         return dict(row) if row is not None else None
+
+
+async def update_analysis_workflow(
+    analysis_id: int,
+    workflow_stage: str,
+    *,
+    head_sha: str | None = None,
+    explanation_json: str | None = None,
+    reanalysis_json: str | None = None,
+) -> None:
+    """Persist workflow progress and optional explanation/re-analysis payloads."""
+    async with _connect() as connection:
+        await connection.execute(
+            """
+            UPDATE analyses
+            SET workflow_stage = ?,
+                head_sha = COALESCE(?, head_sha),
+                explanation_json = COALESCE(?, explanation_json),
+                reanalysis_json = COALESCE(?, reanalysis_json)
+            WHERE id = ?
+            """,
+            (
+                workflow_stage,
+                head_sha,
+                explanation_json,
+                reanalysis_json,
+                analysis_id,
+            ),
+        )
+        await connection.commit()
+
+
+async def update_pull_request_head(pr_id: int, head_sha: str) -> None:
+    """Persist the branch head after a patch commit has been pushed."""
+    async with _connect() as connection:
+        await connection.execute(
+            "UPDATE pull_requests SET head_sha = ? WHERE id = ?",
+            (head_sha, pr_id),
+        )
+        await connection.commit()
+
+
+async def update_pull_request_state(pr_id: int, state: str) -> None:
+    """Persist the GitHub pull request state."""
+    async with _connect() as connection:
+        await connection.execute(
+            "UPDATE pull_requests SET state = ? WHERE id = ?",
+            (state, pr_id),
+        )
+        await connection.commit()
